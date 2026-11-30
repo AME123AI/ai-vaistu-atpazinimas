@@ -31,3 +31,26 @@ if upload is not None:
             st.caption('Vaistų sąveikų analizė šiame bandymo lange nevykdoma.')
         else:
             st.warning('Patikimo vizualaus atitikmens šiame mažame kataloge nerasta. Tai nereiškia, kad vaistas neegzistuoja. Toliau naudokite pagrindinės programos OCR ir rankinę VVKT paiešką.')
+
+# Atskirta tekstinė paieška: katalogas nėra patvirtintas VVKT registras.
+from katalogo_paieska import load_rows, search, ocr
+st.divider()
+st.header('Išplėstinė tekstinė pakuočių paieška')
+rows=load_rows()
+st.caption(f'{len(rows)} nepatvirtintų katalogo įrašų. Tai nėra vizualinis atpažinimas ar medicininė identifikacija.')
+if upload is not None and len(upload.getvalue())<=12*1024*1024:
+    if st.button('Perskaityti pakuotės užrašus (OCR)'):
+        try:
+            st.session_state['katalogo_tekstas']=ocr(upload.getvalue())
+        except Exception as exc:
+            st.session_state['katalogo_tekstas']=''
+            st.error(f'OCR nepavyko: {type(exc).__name__}. Įrašykite tekstą ranka.')
+text=st.text_area('Pakuotės tekstas (galima pataisyti arba įrašyti ranka)',key='katalogo_tekstas')
+if text.strip():
+    matches=search(text,rows)
+    if not matches:
+        st.warning('Tikslaus katalogo pavadinimo nerasta. Naudokite pagrindinės programos VVKT paiešką.')
+    else:
+        st.warning('Tai tik tekstiniai pasiūlymai. Patikrinkite visą pavadinimą, stiprumą ir formą VVKT. Nepatvirtinti įrašai nenaudojami sąveikoms.')
+        st.write(f'Rasta katalogo įrašų: {len(matches)}')
+        st.dataframe([{'Pavadinimas':r['db_pavadinimas'],'Stiprumas (nepatvirtintas)':r['db_stiprumas'],'Forma (nepatvirtinta)':r['db_forma'],'Stiprumo tekstas rastas':ok,'Šaltinis':r['saltinio_puslapis']} for ok,_,r in matches],hide_index=True)
