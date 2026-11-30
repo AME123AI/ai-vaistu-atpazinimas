@@ -4,7 +4,7 @@ from pakuociu_atpazinimas import compare_image, CATALOG
 
 st.set_page_config(page_title='Nemokama pakuočių patikra', page_icon='💊')
 st.title('💊 Nemokama pakuočių vaizdų patikra')
-st.info('Bandomasis vietinis vaizdų palyginimas. OCR ir interneto paslaugos nenaudojamos. Nereikia API rakto ar mokėjimo kortelės.')
+st.info('Bandomasis vietinis vaizdų palyginimas. OCR vykdomas vietoje, be išorinių API. Nereikia API rakto ar mokėjimo kortelės.')
 st.caption('Šiuo metu kataloge: ' + ', '.join(x['name'] for x in CATALOG) + '. Tai tik dvi pavyzdinės pakuotės.')
 upload=st.file_uploader('Įkelkite pakuotės JPG arba PNG nuotrauką', type=['jpg','jpeg','png'])
 if upload is not None:
@@ -38,13 +38,21 @@ st.divider()
 st.header('Išplėstinė tekstinė pakuočių paieška')
 rows=load_rows()
 st.caption(f'{len(rows)} nepatvirtintų katalogo įrašų. Tai nėra vizualinis atpažinimas ar medicininė identifikacija.')
+import hashlib
 if upload is not None and len(upload.getvalue())<=12*1024*1024:
-    if st.button('Perskaityti pakuotės užrašus (OCR)'):
+    digest=hashlib.sha256(upload.getvalue()).hexdigest()
+    retry=st.button('Pakartoti OCR')
+    if retry or st.session_state.get('ocr_digest')!=digest:
+        st.session_state['ocr_digest']=digest
+        st.session_state['katalogo_tekstas']=''
         try:
-            st.session_state['katalogo_tekstas']=ocr(upload.getvalue())
+            with st.spinner('Automatiškai tikrinamos įvairios nuotraukos orientacijos…'):
+                st.session_state['katalogo_tekstas']=ocr(upload.getvalue())
         except Exception as exc:
-            st.session_state['katalogo_tekstas']=''
-            st.error(f'OCR nepavyko: {type(exc).__name__}. Įrašykite tekstą ranka.')
+            st.error(f'OCR nepavyko: {type(exc).__name__}. Galite pakartoti bandymą.')
+else:
+    if st.session_state.pop('ocr_digest',None) is not None:
+        st.session_state['katalogo_tekstas']=''
 text=st.text_area('Pakuotės tekstas (galima pataisyti arba įrašyti ranka)',key='katalogo_tekstas')
 if text.strip():
     matches=search(text,rows)
