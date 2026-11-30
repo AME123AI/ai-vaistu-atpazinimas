@@ -2435,6 +2435,81 @@ def partial_brand_candidates(ocr_text, strengths, form):
     return list(options) if len(options) == 1 else []
 
 
+
+def ocr_ingredient_clues(ocr_text):
+    """Nustato VVKT sudėtyje minimų veikliųjų medžiagų požymius iš OCR.
+
+    Tik PAIEŠKOS požymis, niekada automatinis vaisto tapatybės įrodymas.
+    Sutampančios bent 9 pradžios raidės (be fuzzy) saugo nuo
+    ketoprofeno ir deksketoprofeno sutapatinimo.
+    """
+    if not ocr_text or "veiklioji_medz_lt" not in vvkt.columns:
+        return []
+
+    def ingredient_words(value):
+        value = normalize_text(value).replace("x", "ks")
+        return [w for w in re.findall(r"[a-z]{9,}", value)
+                if w not in ("hidrochloridas", "hidrochlorido", "monohidratas",
+                             "dihidratas", "natrio", "druska", "distiliatas",
+                             "hidrobromidas", "hidrobromido", "hydrochloridum")]
+
+    # Pakuotėje dažnos linksnių formos, todėl lyginame vienodą šaknies pradžią;
+    # trumpi ir vien panašūs cheminiai pavadinimai nėra naudojami.
+    observed = {w[:9] for w in ingredient_words(ocr_text)}
+    if not observed:
+        return []
+    clues = []
+    for value in vvkt["veiklioji_medz_lt"].dropna().astype(str).drop_duplicates():
+        words = ingredient_words(value)
+        if any(w[:9] in observed for w in words):
+            clues.append(str(value))
+    return clues
+
+
+def ingredient_based_vvkt_suggestions(ocr_text, found_strengths, found_form, exclude=()):
+    """Atsarginė VVKT paieška pagal medžiagą + dozę + formą.
+
+    Nepriima vaisto tapatybės: viena medžiaga gali priklausyti daugeliui
+    skirtingų prekinių pavadinimų. Todėl grąžina tik rankinius pasiūlymus.
+    """
+    clues = ocr_ingredient_clues(ocr_text)
+    if not clues or not found_strengths or not found_form:
+        return []
+    clue_set = set(clues)
+    blocked = set(exclude)
+    candidates = []
+    for _, row in vvkt.iterrows():
+        name = clean_value(row.get("preparato_pav"))
+        ingredient = clean_value(row.get("veiklioji_medz_lt"))
+        strength = clean_value(row.get("stiprumas"))
+        form = clean_value(row.get("farmacine_forma_lt"))
+        route = clean_value(row.get("vartojimo_budas"))
+        if ingredient not in clue_set or name in blocked:
+            continue
+        matches_strength = any(
+            normalize_strength_value(x) == normalize_strength_value(strength)
+            or strength_score(strength, x) >= 0.95
+            for x in found_strengths
+        )
+        if not matches_strength or not forms_compatible(found_form, form):
+            continue
+        candidates.append({
+            "name": name, "ingredient": ingredient, "strength": strength,
+            "form": form, "route": route,
+            "score": 0.50, "name_score": 0.0, "ingredient_score": 0.0,
+            "strength_score": 1.0, "form_score": 1.0,
+            "ocr_strength_match": True, "ocr_form_match": True,
+            "ingredient_ocr_clue": True,
+            "partial_ocr_brand": False,
+        })
+    # Nekartojame registrinių įrašų ir nerodome vieno atsitiktinio varianto
+    # kaip vienintelio patikimo sprendimo.
+    unique = {}
+    for item in candidates:
+        key = (item["name"], item["strength"], item["form"], item["ingredient"])
+        unique[key] = item
+    return list(unique.values())
+
 # =========================================================
 # VVKT KANDIDATŲ REITINGAVIMAS – PATOBULINTA VERSIJA
 # =========================================================
@@ -2543,6 +2618,27 @@ def rank_vvkt_candidates(ocr_text, top_n=5):
         1 if r["ocr_form_match"] is True else (0 if r["ocr_form_match"] is None else -1),
         r["score"], r["name_score"]
     ), reverse=True)
+    # Tik kai OCR patikimai NENUSTATĖ prekinio pavadinimo:
+    # sudėties požymį naudojame papildomiems VVKT paieškos pasiūlymams.
+    # Čia nėra automatinio tapatybės priskyrimo.
+    if not explicit_name:
+        suggested = ingredient_based_vvkt_suggestions(
+            ocr_text, found_strengths, found_form,
+            exclude=(),
+        )
+        existing = {(c["name"], c["strength"], c["form"], c["ingredient"]) for c in results}
+        additions = [c for c in suggested if
+                     (c["name"], c["strength"], c["form"], c["ingredient"]) not in existing]
+        results.extend(additions)
+        # Pagal medžiagą suformuoti pasiūlymai rodomi aiškiai atskirai nuo
+        # netikslaus fuzzy prekės vardo panašumo, o tikslus vardo fragmentas
+        # ir toliau lieka aukštesnio prioriteto už tik medžiagą.
+        results.sort(key=lambda c: (
+            2 if c.get("partial_ocr_brand") and c.get("ocr_strength_match") is True
+                 and c.get("ocr_form_match") is True else
+            1 if c.get("ingredient_ocr_clue") else 0,
+            c["score"]
+        ), reverse=True)
     return results[:top_n]
 
 # =========================================================
@@ -2741,6 +2837,11 @@ if uploaded:
     )
 
     if ranked_candidates:
+        if any(c.get("ingredient_ocr_clue") for c in ranked_candidates):
+            st.warning("VVKT variantai papildomai pasiūlyti pagal OCR perskaitytą "
+                       "veikliosios medžiagos užuominą, stiprumą ir farmacinę formą. "
+                       "Tai NĖRA iš nuotraukos nustatytas vaisto prekinis pavadinimas. "
+                       "Privaloma rankiniu būdu palyginti pakuotę ir visus VVKT duomenis.")
         if any(c.get("partial_ocr_brand") for c in ranked_candidates):
             st.warning("OCR perskaitė tik pavadinimo fragmentą. VVKT pasiūlymas "
                        "sudarytas pagal fragmentą, stiprumą ir formą. "
@@ -3115,6 +3216,11 @@ if second_uploaded:
     )
 
     if second_ranked_candidates:
+        if any(c.get("ingredient_ocr_clue") for c in second_ranked_candidates):
+            st.warning("VVKT variantai papildomai pasiūlyti pagal OCR perskaitytą "
+                       "veikliosios medžiagos užuominą, stiprumą ir farmacinę formą. "
+                       "Tai NĖRA iš nuotraukos nustatytas vaisto prekinis pavadinimas. "
+                       "Privaloma rankiniu būdu palyginti pakuotę ir visus VVKT duomenis.")
         if any(c.get("partial_ocr_brand") for c in second_ranked_candidates):
             st.warning("OCR perskaitė tik pavadinimo fragmentą. VVKT pasiūlymas "
                        "sudarytas pagal fragmentą, stiprumą ir formą. "
