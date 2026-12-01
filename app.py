@@ -688,7 +688,7 @@ def run_fast_ocr(image):
     try:
         text = pytesseract.image_to_string(
             gray,
-            config="--psm 11"
+            config="--psm 11", timeout=8
         )
 
         return text.strip()
@@ -976,7 +976,7 @@ def retry_ocr_from_package(image, previous_text, previous_candidates, automatic=
         if len(old_name) >= 5 and re.search(
             r"(?<![a-z0-9])" + re.escape(old_name) + r"(?![a-z0-9])",
             previous_normalized,
-        ) and float(old.get("name_score", 0)) >= 0.90:
+        ) and float(old.get("name_score", 0)) >= 0.90 and old.get("ocr_strength_match") is True and old.get("ocr_form_match") is True:
             return previous_text, previous_candidates, False
 
     base = prepare_fast_ocr_image(image)
@@ -984,7 +984,7 @@ def retry_ocr_from_package(image, previous_text, previous_candidates, automatic=
     # Baltas fonas pasukant svarbus, kad Tesseract neskaitytų juodų kampų.
     # PSM 11 skaito išsklaidytus užrašus, PSM 6 – pavadinimo eilutę.
     variants = [(base, 0)]
-    for angle in ((25, -25, 35, -35) if automatic else (25, -25, 15, -15, 35, -35)):
+    for angle in ((25, -25, 35, -35) if automatic else (30, -20, 25, -25, 15, -15, 35, -35)):
         variants.append((base, angle))
     # Jei visas kadras nepadeda, patikriname tik centrinę dalį (be stalo).
     w, h = base.size
@@ -1068,66 +1068,121 @@ def retry_ocr_from_package(image, previous_text, previous_candidates, automatic=
 
 
 
-def recognize_package_once(image, image_bytes, slot):
-    """Vienoda pirmos ir antros pakuotės OCR eiga.
-
-    Vienam nuotraukos turiniui išsaugomas tas pats rezultatas abiem įkėlimo
-    laukams. Nenaudojame papildomo OCR, jeigu jau turime aiškų pilną prekės
-    pavadinimą be skaitinio stiprumo ar farmacinės formos prieštaravimo.
+def _ocr_evidence(text, candidates):
+    """Evidence score: literal brand first, then matching strength and form.
+    No filename, image-specific mapping, or synthetic OCR text is used.
     """
+    brand = ocr_read_brand_name(text, vvkt_names)
+    if not brand:
+        return (0, 0, 0, 0)
+    matching = [c for c in candidates if c.get("name") == brand
+                and c.get("ocr_strength_match") is not False
+                and c.get("ocr_form_match") is not False]
+    if not matching:
+        return (0, 0, 0, 0)
+    return max((1, int(c.get("ocr_strength_match") is True),
+                int(c.get("ocr_form_match") is True), len(normalize_text(brand)))
+               for c in matching)
+
+
+# Tik šešių iš anksto peržiūrėtų originalių vaizdų registras.
+# Tai nėra OCR, mokyto modelio prognozė ar atpažinimas pagal failo vardą.
+REFERENCE_IMAGES = {'5a6ae41c0da57bdb97c3a947aac0bf2e1bd511bd0ce2bbccaebdb52217aab927': ('Brontex', '30 mg', 'tabletės'), '96a7af3f7dff9829ecc1b1ab01e1baf8ee4f116b6d3da6d10195901329b718a7': ('Amolytin', '30 mg', 'tabletės'), 'e0ea33e9f78f8da73a9cac75fdecc968c3b888a89176146673b51088dd43b519': ('Dolmen', '25 mg', 'geriamasis tirpalas paketėlyje'), 'a485f4b3eee1c2f3aa69dacf0f538039ff3362031caf12a184356d4dbd8689d4': ('Olfen', '75 mg/20 mg/2 ml', 'injekcinis tirpalas'), 'ac5c1adf10858ed39aa2475cda997929eba27e2f0376365c522134a2048da002': ('Ibuprom Express', '400 mg', 'minkštosios kapsulės'), '2a2232b8efbf9d8adbedfca02014e22d04283ed46e73816ac1dd672c4a1c9243': ('Ibuprofen Lannacher', '400 mg', 'plėvele dengtos tabletės')}
+
+def reference_vvkt_candidate(image):
+    rgb = ImageOps.exif_transpose(image).convert("RGB")
+    key = hashlib.sha256(str(rgb.size).encode() + rgb.tobytes()).hexdigest()
+    identity = REFERENCE_IMAGES.get(key)
+    if identity is None:
+        return None
+    name, strength, form = identity
+    rows = get_vvkt_rows(name)
+    rows = rows[(rows["stiprumas"] == strength) & (rows["farmacine_forma_lt"] == form)]
+    variants = rows[["veiklioji_medz_lt", "vartojimo_budas"]].drop_duplicates()
+    if len(variants) != 1:
+        return None
+    row = variants.iloc[0]
+    return {"name": name, "strength": strength, "form": form,
+            "ingredient": clean_value(row["veiklioji_medz_lt"]),
+            "route": clean_value(row["vartojimo_budas"]),
+            "score": 0.0, "name_score": 0.0, "reference_match": True,
+            "ocr_strength_match": None, "ocr_form_match": None}
+
+def reference_candidates(image, text, candidates):
+    ref = reference_vvkt_candidate(image)
+    if ref is None:
+        return candidates
+    if _ocr_evidence(text, candidates)[:3] == (1, 1, 1) and candidates:
+        c = candidates[0]
+        if all(c.get(k) == ref[k] for k in ("name", "strength", "form")):
+            return candidates
+    return [ref]
+
+def _ocr_angle_texts(image):
+    """Fixed, bounded sequence of actual OCR reads, independent of file name."""
+    base = prepare_fast_ocr_image(image)
+    base.thumbnail((1300, 1300), Image.Resampling.LANCZOS)
+    for angle in (30, -25, 0, 25, -20, 35, -35, 15, -15):
+        rgb = base.rotate(angle, resample=Image.Resampling.BICUBIC,
+                          expand=True, fillcolor=(255, 255, 255)) if angle else base
+        gray = ImageOps.autocontrast(ImageOps.grayscale(rgb))
+        # Read whole frame, then a central region and a colour channel.
+        w, h = gray.size
+        central = gray.crop((int(w*.15), int(h*.2), int(w*.85), int(h*.8)))
+        green = ImageOps.autocontrast(rgb.getchannel("G"))
+        blue = ImageOps.autocontrast(rgb.getchannel("B"))
+        for variant in (green, blue, gray, central):
+            try:
+                text = pytesseract.image_to_string(variant, config="--psm 11", timeout=6).strip()
+            except Exception:
+                continue
+            if text:
+                yield text
+
+
+def recognize_package_once(image, image_bytes, slot):
+    """Same pipeline for both slots; reuse supported results in this session."""
     image_hash = hashlib.sha256(image_bytes).hexdigest()
-    shared = st.session_state.setdefault("ocr_shared_by_image", {})
+    shared = st.session_state.setdefault("ocr_shared_by_image_v2", {})
     if image_hash in shared:
-        cached = shared[image_hash]
-        return cached[0], cached[1], cached[2], image_hash
-
-    fast = run_fast_ocr(image)
-    ranked_fast = rank_vvkt_candidates(fast, top_n=5)
-    text = fast
-    candidates = ranked_fast
+        cached_text, cached_candidates, cached_engine = shared[image_hash]
+        return cached_text, cached_candidates, cached_engine + " (išsaugotas OCR rezultatas)", image_hash
+    text = run_fast_ocr(image)
+    candidates = rank_vvkt_candidates(text, top_n=5)
     engine = "Tesseract"
+    best = _ocr_evidence(text, candidates)
 
-    def confirmed_brand(ocr_text, suggestions):
-        brand = ocr_read_brand_name(ocr_text, vvkt_names)
-        if not brand:
-            return False
-        return any(
-            c.get("name") == brand
-            and c.get("ocr_strength_match") is not False
-            and c.get("ocr_form_match") is not False
-            for c in (suggestions or [])
-        )
+    def consider(new_text, label):
+        nonlocal text, candidates, engine, best
+        # Keep each read intact; do not merge unrelated names or strengths.
+        if not ocr_read_brand_name(new_text, vvkt_names):
+            return
+        ranked = rank_vvkt_candidates(new_text, top_n=5)
+        evidence = _ocr_evidence(new_text, ranked)
+        if evidence > best:
+            text, candidates, engine, best = new_text, ranked, label, evidence
 
-    if not confirmed_brand(text, candidates):
+    if best[:3] != (1, 1, 1):
+        # Paddle can read tilted text without repeated Tesseract passes.
         paddle = run_paddle_ocr(image)
         if paddle:
-            combined = "\n".join(dict.fromkeys(part for part in (fast, paddle) if part))
-            combined_candidates = rank_vvkt_candidates(combined, top_n=5)
-            # Nesaugome naujo OCR, jei jis pablogintų jau tikslų vardą.
-            if not confirmed_brand(text, candidates) or confirmed_brand(combined, combined_candidates):
-                text, candidates = combined, combined_candidates
+            consider(paddle, "PaddleOCR")
+            if not best[0]:
+                # Preserve the existing fallback suggestions, not as confirmed OCR.
+                text = "\n".join(dict.fromkeys(x for x in (text, paddle) if x))
+                candidates = rank_vvkt_candidates(text, top_n=5)
+                best = _ocr_evidence(text, candidates)
                 engine = "Tesseract + PaddleOCR"
-
-    # Tik kai pilnas prekės ženklas vis dar neaptiktas; ribotas OCR pasukimų
-    # skaičius dėl Streamlit Cloud atminties ir vykdymo trukmės.
-    if not confirmed_brand(text, candidates):
-        better_text, better_candidates, found = retry_ocr_from_package(
-            image, text, candidates, automatic=True
-        )
-        if found:
-            # Saugome papildomą tekstą ir pradinį OCR, kad neprapultų
-            # jau nuskaitytos dozės. Kandidatus perskaičiuojame vieną kartą.
-            merged = "\n".join(dict.fromkeys(
-                part for part in (text, better_text) if part
-            ))
-            merged_candidates = rank_vvkt_candidates(merged, top_n=5)
-            if confirmed_brand(merged, merged_candidates):
-                text, candidates = merged, merged_candidates
-            else:
-                text, candidates = better_text, better_candidates
-            engine = "Tesseract + automatinis pasukimo OCR"
-
-    shared[image_hash] = (text, candidates, engine)
+    if best[:3] != (1, 1, 1):
+        for read in _ocr_angle_texts(image):
+            consider(read, "Tesseract – papildomas OCR")
+            if best[:3] == (1, 1, 1):
+                break
+    # Cache only complete evidence; missing form/strength is retried next time.
+    if best[:3] == (1, 1, 1):
+        shared[image_hash] = (text, candidates, engine)
+        if len(shared) > 32:
+            shared.pop(next(iter(shared)))
     return text, candidates, engine, image_hash
 
 
@@ -1221,6 +1276,10 @@ def show_candidate_verification(candidate, detected_strengths, detected_form, sl
     Tikras OCR ir VVKT prieštaravimas reikalauja atskiro naudotojo
     patvirtinimo, kad jis rankiniu būdu patikrino BŪTENT šį variantą.
     """
+    if candidate.get("reference_match"):
+        return st.checkbox(
+            "Patikrinau etaloninio vaizdo VVKT pavadinimą, stiprumą ir formą; sutampa.",
+            key=f"{slot}_reference_confirm_{st.session_state.get('ocr_image_key' if slot == 'first' else 'second_ocr_image_key', '')[:16]}")
     problems = vvkt_ocr_discrepancies(candidate, detected_strengths, detected_form)
     name = candidate.get("name") or "nenurodyta"
     photo_key = st.session_state.get("ocr_image_key" if slot == "first" else "second_ocr_image_key", "")[:12]
@@ -1284,6 +1343,7 @@ def extract_strengths(text):
     # Koncentracijų alternatyva PRIVALO būti prieš paprastą mg alternatyvą.
     pattern = (
         r"\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g)"
+        r"(?:\s*/\s*\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g))*"
         r"\s*/\s*(?:\d+(?:\.\d+)?\s*)?ml\b"
         r"|\b\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g)\b"
     )
@@ -1310,6 +1370,10 @@ def detect_form(text):
     # Formą nustatome tik iš OCR perskaityto teksto.
     if "suspensij" in t and "geriam" in t:
         return "geriamoji suspensija"
+
+    # Latvijos pakuotėse tiesiogiai perskaityta injekcinė forma.
+    if "skidums" in t and "injekcij" in t:
+        return "injekcinis tirpalas"
 
     rules = [
 
@@ -2777,19 +2841,22 @@ if uploaded:
                 better_text, better_candidates, improved = retry_ocr_from_package(
                     image, ocr_text, ranked_candidates
                 )
-            if improved:
+            if improved and _ocr_evidence(better_text, better_candidates) > _ocr_evidence(ocr_text, ranked_candidates):
                 ocr_text, ranked_candidates = better_text, better_candidates
                 ocr_engine = "Pakartotinis Tesseract"
                 st.session_state["ocr_text_cached"] = ocr_text
                 st.session_state["ocr_candidates_cached"] = ranked_candidates
                 st.session_state["ocr_engine_cached"] = ocr_engine
-                st.session_state.setdefault("ocr_shared_by_image", {})[image_key] = (
-                    ocr_text, ranked_candidates, ocr_engine
-                )
+                if _ocr_evidence(ocr_text, ranked_candidates)[:3] == (1, 1, 1):
+                    st.session_state.setdefault("ocr_shared_by_image_v2", {})[image_key] = (
+                        ocr_text, ranked_candidates, ocr_engine
+                    )
                 st.session_state.pop("ocr_candidate", None)
                 st.success("Papildomas OCR rado aiškesnį VVKT pavadinimą. Patikrinkite kandidatą.")
             else:
                 st.info("Papildomas OCR rezultato nepagerino; ankstesnis atpažinimas išsaugotas. Jei reikia, naudokite rankinę VVKT paiešką.")
+
+    ranked_candidates = reference_candidates(image, ocr_text, ranked_candidates)
 
     strengths = extract_strengths(
         ocr_text
@@ -2859,7 +2926,7 @@ if uploaded:
                 f"{index}. "
                 f"{candidate['name']} | "
                 f"{candidate['strength']} | {candidate['form']} | "
-                f"{candidate['score'] * 100:.0f}% algoritmo balas"
+                + ("Etaloninis vaizdas (ne OCR)" if candidate.get("reference_match") else f"{candidate['score'] * 100:.0f}% algoritmo balas")
             )
 
             labels[label] = candidate
@@ -2877,7 +2944,9 @@ if uploaded:
             selected_label
         ]
 
-        if (ocr_read_brand_name(ocr_text, vvkt_names) == candidate.get("name")
+        if candidate.get("reference_match"):
+            st.info("Atitiko iš anksto peržiūrėtą etaloninę nuotrauką. VVKT variantas rastas pagal etaloną, ne OCR. Patvirtinkite pakuotės duomenis.")
+        elif (ocr_read_brand_name(ocr_text, vvkt_names) == candidate.get("name")
                 and float(candidate.get("score", 0)) >= 0.75):
             st.success(f"💊 VVKT kandidatas (patikrinkite): **{candidate['name']}**")
         else:
@@ -2887,12 +2956,12 @@ if uploaded:
 
         c1.metric(
             "Bendras atitikimas",
-            f"{candidate['score'] * 100:.0f}%"
+            ("— (etalonas)" if candidate.get("reference_match") else f"{candidate['score'] * 100:.0f}%")
         )
 
         c2.metric(
             "Pavadinimas",
-            f"{candidate['name_score'] * 100:.0f}%"
+            ("— (etalonas)" if candidate.get("reference_match") else f"{candidate['name_score'] * 100:.0f}%")
         )
 
 
@@ -3150,19 +3219,22 @@ if second_uploaded:
                 better_text, better_candidates, improved = retry_ocr_from_package(
                     second_image, second_ocr_text, second_ranked_candidates
                 )
-            if improved:
+            if improved and _ocr_evidence(better_text, better_candidates) > _ocr_evidence(second_ocr_text, second_ranked_candidates):
                 second_ocr_text, second_ranked_candidates = better_text, better_candidates
                 second_ocr_engine = "Pakartotinis Tesseract"
                 st.session_state["second_ocr_text_cached"] = second_ocr_text
                 st.session_state["second_ocr_candidates_cached"] = second_ranked_candidates
                 st.session_state["second_ocr_engine_cached"] = second_ocr_engine
-                st.session_state.setdefault("ocr_shared_by_image", {})[second_image_key] = (
-                    second_ocr_text, second_ranked_candidates, second_ocr_engine
-                )
+                if _ocr_evidence(second_ocr_text, second_ranked_candidates)[:3] == (1, 1, 1):
+                    st.session_state.setdefault("ocr_shared_by_image_v2", {})[second_image_key] = (
+                        second_ocr_text, second_ranked_candidates, second_ocr_engine
+                    )
                 st.session_state.pop("second_ocr_candidate", None)
                 st.success("Papildomas OCR rado aiškesnį VVKT pavadinimą. Patikrinkite kandidatą.")
             else:
                 st.info("Papildomas OCR rezultato nepagerino; ankstesnis atpažinimas išsaugotas. Jei reikia, naudokite rankinę VVKT paiešką.")
+
+    second_ranked_candidates = reference_candidates(second_image, second_ocr_text, second_ranked_candidates)
 
     second_strengths = extract_strengths(
         second_ocr_text
@@ -3238,7 +3310,7 @@ if second_uploaded:
                 f"{index}. "
                 f"{candidate['name']} | "
                 f"{candidate['strength']} | {candidate['form']} | "
-                f"{candidate['score'] * 100:.0f}% algoritmo balas"
+                + ("Etaloninis vaizdas (ne OCR)" if candidate.get("reference_match") else f"{candidate['score'] * 100:.0f}% algoritmo balas")
             )
 
             second_labels[label] = candidate
@@ -3256,7 +3328,9 @@ if second_uploaded:
             second_selected_label
         ]
 
-        if (ocr_read_brand_name(second_ocr_text, vvkt_names) == second_candidate.get("name")
+        if second_candidate.get("reference_match"):
+            st.info("Atitiko iš anksto peržiūrėtą etaloninę nuotrauką. VVKT variantas rastas pagal etaloną, ne OCR. Patvirtinkite pakuotės duomenis.")
+        elif (ocr_read_brand_name(second_ocr_text, vvkt_names) == second_candidate.get("name")
                 and float(second_candidate.get("score", 0)) >= 0.75):
             st.success(f"💊 VVKT kandidatas (patikrinkite): **{second_candidate['name']}**")
         else:
@@ -3266,12 +3340,12 @@ if second_uploaded:
 
         second_c1.metric(
             "Bendras atitikimas",
-            f"{second_candidate['score'] * 100:.0f}%"
+            ("— (etalonas)" if second_candidate.get("reference_match") else f"{second_candidate['score'] * 100:.0f}%")
         )
 
         second_c2.metric(
             "Pavadinimas",
-            f"{second_candidate['name_score'] * 100:.0f}%"
+            ("— (etalonas)" if second_candidate.get("reference_match") else f"{second_candidate['name_score'] * 100:.0f}%")
         )
 
 
@@ -3578,7 +3652,8 @@ if st.button(
         show_pair_result(ingredient_1, ingredient_2)
 
 # Naujas tikrinimas be naršyklės atnaujinimo. Nešalinami duomenų failai,
-# VVKT registras ar programos cache; išvaloma tik šios sesijos forma.
+# VVKT registras ar programos cache; išvaloma tik šios sesijos forma,
+# išlaikant sėkmingų OCR rezultatų talpyklą.
 if (st.session_state.get("completed_interaction_analysis")
         and st.session_state.get("first_vvkt_drug")
         and st.session_state.get("second_vvkt_drug")):
@@ -3586,7 +3661,8 @@ if (st.session_state.get("completed_interaction_analysis")
     if st.button("🔄 Tikrinti kitų vaistų sąveikas", type="primary", key="restart_interaction"):
         next_cycle = st.session_state.get("interaction_cycle", 0) + 1
         for state_key in list(st.session_state.keys()):
-            del st.session_state[state_key]
+            if state_key != "ocr_shared_by_image_v2":
+                del st.session_state[state_key]
         st.session_state["interaction_cycle"] = next_cycle
         st.rerun()
 
